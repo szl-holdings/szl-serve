@@ -34,7 +34,7 @@ dependencies = [
 [project.optional-dependencies]
 energy = ["szl-energy-attest>=0.3.4"]
 gpu = ["pynvml>=13.0.1"]
-sign = ["szl-receipt-dsse>=0.3.4"]
+sign = ["szl-receipt-dsse>=0.3.6"]
 test = ["pytest", "setuptools>=84.2.1", "wheel"]
 
 [project.urls]
