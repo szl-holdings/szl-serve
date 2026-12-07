@@ -1,0 +1,68 @@
+{
+  "schema": "szl.wiring.v1",
+  "repository": "szl-holdings/szl-serve",
+  "classification": "PARTIAL",
+  "target": "WIRED",
+  "layers": {
+    "python_backend": {
+      "present": true,
+      "addition": "szl_serve/health.py"
+    },
+    "frontend_adapter": {
+      "present": false,
+      "reason": "serving package; no UI contract"
+    },
+    "evidence_boundary": {
+      "present": true,
+      "existing": [
+        "evidence/",
+        "schemas/"
+      ]
+    },
+    "ci_operations": {
+      "present": true,
+      "existing": [
+        ".github/workflows/",
+        "tests/"
+      ]
+    }
+  },
+  "quartet": {
+    "python": true,
+    "frontend": false,
+    "lean": false,
+    "rust": false,
+    "coq": false,
+    "rationale": "Serving package remains Python/evidence-first."
+  },
+  "hf_alignment": {
+    "mapping_status": "EXPLICIT_MAPPING_REQUIRED",
+    "candidate_assets": [
+      "SZLHOLDINGS/szl-model-inference-lab"
+    ],
+    "immutable_revision_required": true
+  },
+  "leader_study": [
+    {
+      "name": "FastAPI",
+      "source": "https://fastapi.tiangolo.com/",
+      "adoption": "Use typed health/readiness contracts."
+    },
+    {
+      "name": "Pydantic",
+      "source": "https://docs.pydantic.dev/",
+      "adoption": "Validate runtime metadata."
+    },
+    {
+      "name": "OpenTelemetry",
+      "source": "https://opentelemetry.io/docs/",
+      "adoption": "Receipt-safe service telemetry."
+    }
+  ],
+  "acceptance": [
+    "compile health module",
+    "direct health smoke",
+    "git diff --check"
+  ],
+  "rollback": "Delete added health and manifest files from branch."
+}
