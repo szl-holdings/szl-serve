@@ -60,8 +60,10 @@
     }
   ],
   "acceptance": [
-    "compile health module",
-    "direct health smoke",
+    "python3 -m compileall -q szl_serve/health.py",
+    "PYTHONPATH=. python3 -c \"from szl_serve.health import health_payload; print(health_payload())\"",
+    "focused health contract tests when pytest is available",
+    "offline test suite when pytest is available",
     "git diff --check"
   ],
   "rollback": "Delete added health and manifest files from branch."
