@@ -23,6 +23,10 @@ Homepage: [a-11-oy.com](https://a-11-oy.com) · Owner: Stephen P. Lutar Jr. / SZ
 
 ---
 
+## Scope and data boundary
+
+The repository's clinical status and accepted data types are UNKNOWN; the excerpt does not establish a non-clinical boundary.
+
 ## What this is NOT
 
 - **Not vLLM. Not TGI. Not TensorRT-LLM. Not SGLang. Not Dynamo.** Those names are the 2026 silhouette. This repo does not vendor-copy them. GPU path is **ROADMAP** until MEASURED on named hardware.
