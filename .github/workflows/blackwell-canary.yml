@@ -1,0 +1,88 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 SZL Holdings
+# Isolated, opt-in Blackwell canary receipt workflow (issue #67).
+# Manual dispatch only. Never launches a provider or paid compute. Runs on a
+# GitHub-hosted CPU runner and replays a recorded evidence file, or records
+# NOT_RUN/HOLD honestly when no evidence is supplied. CPU defaults unchanged.
+name: Blackwell canary receipt (opt-in)
+
+on:
+  workflow_dispatch:
+    inputs:
+      opt_in:
+        description: "Set true to opt in to the isolated canary"
+        required: true
+        default: "false"
+        type: choice
+        options: ["false", "true"]
+      admission_id:
+        description: "Lease/admission ID authorizing this canary"
+        required: false
+        default: ""
+      owner:
+        description: "Admission owner"
+        required: false
+        default: ""
+      evidence_path:
+        description: "Repo path to a recorded canary evidence JSON (optional)"
+        required: false
+        default: ""
+      expected_checkpoint_sha256:
+        description: "Pinned checkpoint SHA-256 (optional)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  canary:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install hash-locked test closure (no GGUF download)
+        run: |
+          python -m pip install --require-hashes -r requirements/test.lock
+          python -m pip install --no-deps -e .
+      - name: Canary unit tests
+        run: pytest -q tests/test_blackwell_canary.py
+      - name: Build canary receipt (no provider launch)
+        env:
+          OPT_IN: ${{ inputs.opt_in }}
+          ADMISSION_ID: ${{ inputs.admission_id }}
+          OWNER: ${{ inputs.owner }}
+          EVIDENCE_PATH: ${{ inputs.evidence_path }}
+          EXPECTED_SHA: ${{ inputs.expected_checkpoint_sha256 }}
+        run: |
+          args=(--output canary-receipt.json)
+          [ "$OPT_IN" = "true" ] && args+=(--opt-in)
+          [ -n "$ADMISSION_ID" ] && args+=(--admission-id "$ADMISSION_ID")
+          [ -n "$OWNER" ] && args+=(--owner "$OWNER")
+          [ -n "$EVIDENCE_PATH" ] && args+=(--evidence "$EVIDENCE_PATH")
+          [ -n "$EXPECTED_SHA" ] && args+=(--expected-checkpoint-sha256 "$EXPECTED_SHA")
+          set +e
+          python -m szl_serve.blackwell_canary "${args[@]}"
+          rc=$?
+          set -e
+          python -c "import json; r=json.load(open('canary-receipt.json')); print('verdict=' + r['verdict'] + ' admitted=' + str(r['admission']['admitted']) + ' provider_launch=' + str(r['provider_launch']))"
+          echo "canary rc=$rc (0 PASS, 3 HOLD/NOT_RUN, 1 FAIL)"
+          # HOLD/NOT_RUN is an honest non-pass, not a workflow failure; FAIL is.
+          [ "$rc" = "1" ] && exit 1
+          exit 0
+      - name: Independent replay of the receipt seal
+        run: |
+          python - <<'PY'
+          import json
+          from szl_serve.blackwell_canary import verify_receipt
+          r = json.load(open("canary-receipt.json"))
+          ok, detail = verify_receipt(r)
+          print("replay:", ok, detail)
+          raise SystemExit(0 if ok else 1)
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: blackwell-canary-receipt
+          path: canary-receipt.json
