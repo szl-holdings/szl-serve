@@ -147,14 +147,15 @@ def test_lost_response_is_unknown_and_never_retried_by_qualifier():
 
 
 class FakeHeaders:
-    def __init__(self, content_type: str):
+    def __init__(self, content_type: str, length: int):
         self.content_type = content_type
+        self.length = length
 
     def get_content_type(self) -> str:
         return self.content_type
 
-    def get_all(self, _name):
-        return None  # synthetic close-delimited response with no framing header
+    def get_all(self, name):
+        return [str(self.length)] if name == "Content-Length" else [self.content_type] if name == "Content-Type" else None
 
 
 class FakeResponse:
@@ -166,7 +167,7 @@ class FakeResponse:
         final_url: str = "https://example.test/x",
     ):
         self.body = body
-        self.headers = FakeHeaders(content_type)
+        self.headers = FakeHeaders(content_type, len(body))
         self.final_url = final_url
 
     def __enter__(self):

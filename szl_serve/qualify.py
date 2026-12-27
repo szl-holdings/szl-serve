@@ -8,14 +8,21 @@ success into capability evidence.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
+from email.message import Message
 from datetime import datetime, timezone
 import hashlib
 import json
 import math
+import re
+import socket
+import ssl
+import time
+import threading
 from typing import Any, Callable, Mapping
 from urllib.parse import urljoin, urlparse
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, Request
 
 from szl_serve.recipe import (
     ATELIER_SERVE_STUDIO,
@@ -34,6 +41,20 @@ EXPECTED_SOURCE_REPOSITORY = "szl-holdings/szl-forge"
 DEFAULT_TIMEOUT_SECONDS = 5.0
 DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024
 MAX_JSON_NESTING = 64
+MAX_ACTIVE_READS = 4
+MAX_CONNECT_ADDRESSES = 8
+_ACTIVE_READS = threading.BoundedSemaphore(MAX_ACTIVE_READS)
+MAX_HEADER_LINE = 8192
+MAX_HEADER_BYTES = 65536
+MAX_HEADER_COUNT = 100
+MAX_CHUNK_SIZE_LINE = 32
+MAX_CHUNKS = 1024
+MAX_CHUNK_OVERHEAD = (MAX_CHUNK_SIZE_LINE + 2) * (MAX_CHUNKS + 1) + 2
+MAX_WIRE_BYTES = MAX_HEADER_BYTES + 1024 * 1024 + MAX_CHUNK_OVERHEAD
+_HEADER_NAME = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+_HEX = re.compile(rb"[0-9A-Fa-f]+")
+_STATUS = re.compile(rb"HTTP/1\.[01] ([0-9]{3}) [\x20-\x7e\t]*")
+
 ENDPOINTS = {
     "build_info": "/api/build-info",
     "identity": "/api/v1/identity",
@@ -83,9 +104,204 @@ class _SameOriginRedirectHandler(HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def _open_url(request: Request, timeout_seconds: float):
-    opener = build_opener(_SameOriginRedirectHandler(request.full_url))
-    return opener.open(request, timeout=timeout_seconds)
+class _ReadOperation:
+    """Caller deadline/cancel fence; the worker owns and closes its sockets."""
+
+    def __init__(self, deadline: float):
+        self.deadline = deadline
+        self.cancelled = threading.Event()
+        self._lock = threading.Lock()
+        self._socket = None
+
+    def remaining(self) -> float:
+        remaining = self.deadline - time.monotonic()
+        if self.cancelled.is_set() or remaining <= 0:
+            raise QualificationReadError("TRANSPORT_DEADLINE_EXCEEDED")
+        return remaining
+
+    def register(self, sock) -> None:
+        # Lock only around metadata, never around DNS, connect, send or recv.
+        with self._lock:
+            self.remaining()
+            self._socket = sock
+
+    def unregister(self, sock) -> None:
+        with self._lock:
+            if self._socket is sock:
+                self._socket = None
+
+    def cancel(self) -> None:
+        with self._lock:
+            self.cancelled.set()
+            sock = self._socket
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                # Unconnected/detached/already closed; worker owns final close.
+                pass
+
+    def authorize_get(self, sock) -> float:
+        # No new GET authorization after cancellation/expiry. A syscall already
+        # authorized before cancellation may have queued bytes in the kernel.
+        with self._lock:
+            if self._socket is not sock:
+                raise QualificationReadError("TRANSPORT_SOCKET_UNREGISTERED")
+            return self.remaining()
+
+
+def _connect_with_budget(host: str, port: int, operation: _ReadOperation):
+    operation.remaining()
+    addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    operation.remaining()  # DNS can outlive the caller; never connect afterwards.
+    last_error = None
+    for family, kind, protocol, _canonical, address in addresses[:MAX_CONNECT_ADDRESSES]:
+        operation.remaining()
+        sock = socket.socket(family, kind, protocol)
+        connected = False
+        try:
+            operation.register(sock)
+            sock.settimeout(operation.remaining())
+            sock.connect(address)
+            operation.remaining()
+            connected = True
+            return sock
+        except OSError as exc:
+            last_error = exc
+        finally:
+            if not connected:
+                operation.unregister(sock)
+                sock.close()
+    operation.remaining()
+    if last_error is not None:
+        raise last_error
+    raise QualificationReadError("TRANSPORT_NO_ADDRESS")
+
+
+class _RawMetadataResponse:
+    """One dedicated connection; no private HTTPResponse decoding hooks."""
+
+    def __init__(self, sock, url: str, operation: _ReadOperation):
+        self.sock = sock
+        self.url = url
+        self.operation = operation
+        self.buffer = bytearray()
+        self.wire_bytes = 0
+        self.headers = Message()
+        status = self.readline(MAX_HEADER_LINE)
+        match = _STATUS.fullmatch(status[:-2])
+        if not match:
+            raise QualificationReadError("INVALID_HTTP_STATUS")
+        code = int(match[1])
+        if 300 <= code <= 399:
+            raise QualificationReadError("REDIRECT_UNSUPPORTED")
+        if code != 200:
+            raise QualificationReadError("HTTP_STATUS_NOT_200")
+        total = len(status)
+        for count in range(MAX_HEADER_COUNT + 1):
+            line = self.readline(MAX_HEADER_LINE)
+            total += len(line)
+            if total > MAX_HEADER_BYTES:
+                raise QualificationReadError("HEADER_BUDGET_EXCEEDED")
+            if line == b"\r\n":
+                break
+            if count == MAX_HEADER_COUNT:
+                raise QualificationReadError("HEADER_COUNT_EXCEEDED")
+            name, sep, value = line[:-2].partition(b":")
+            if not sep or not _HEADER_NAME.fullmatch(name) or any(
+                b < 32 and b != 9 or b >= 127 for b in value
+            ):
+                raise QualificationReadError("INVALID_HEADER")
+            self.headers[name.decode("ascii")] = value.strip(b" \t").decode("ascii")
+        self.version = status[:8]
+
+    def geturl(self):
+        return self.url
+
+    def _fill(self) -> bool:
+        remaining = self.operation.remaining()
+        budget = MAX_WIRE_BYTES - self.wire_bytes
+        if budget <= 0:
+            raise QualificationReadError("WIRE_BUDGET_EXCEEDED")
+        self.sock.settimeout(remaining)
+        block = self.sock.recv(min(4096, budget))
+        if not block:
+            return False
+        self.wire_bytes += len(block)
+        self.buffer.extend(block)
+        return True
+
+    def readline(self, limit: int) -> bytes:
+        while True:
+            end = self.buffer.find(b"\n")
+            if end >= 0:
+                if end + 1 > limit:
+                    raise QualificationReadError("WIRE_LINE_TOO_LONG")
+                line = bytes(self.buffer[:end + 1])
+                del self.buffer[:end + 1]
+                if not line.endswith(b"\r\n") or b"\r" in line[:-2]:
+                    raise QualificationReadError("INVALID_WIRE_LINE")
+                return line
+            if len(self.buffer) >= limit:
+                raise QualificationReadError("WIRE_LINE_TOO_LONG")
+            if not self._fill():
+                raise QualificationReadError("INCOMPLETE_RESPONSE")
+
+    def read(self, size: int) -> bytes:
+        # Caller has already bounded size; preserve bytes without decoding.
+        while len(self.buffer) < size:
+            if not self._fill():
+                break
+        body = bytes(self.buffer[:size])
+        del self.buffer[:size]
+        return body
+
+
+@contextmanager
+def _open_url(request: Request, operation: _ReadOperation):
+    # Direct HTTP(S) metadata GET; no implicit proxy, redirect or HTTP retries.
+    url = request.full_url
+    if any(ord(ch) <= 32 or ord(ch) == 127 for ch in url):
+        raise QualificationReadError("INVALID_TRANSPORT_URL")
+    parts = urlparse(url)
+    if (parts.scheme not in ("http", "https") or not parts.hostname
+            or parts.username is not None or parts.password is not None
+            or parts.fragment or parts.params or request.get_method() != "GET"):
+        raise QualificationReadError("INVALID_TRANSPORT_URL")
+    host = parts.hostname.encode("idna").decode("ascii")
+    port = parts.port if parts.port is not None else (443 if parts.scheme == "https" else 80)
+    if port == 0:
+        raise QualificationReadError("INVALID_TRANSPORT_URL")
+    authority = f"[{host}]" if ":" in host else host
+    if parts.port is not None:
+        authority += f":{port}"
+    target = (parts.path or "/") + (("?" + parts.query) if parts.query else "")
+    if (not target.startswith("/") or target.startswith("//")
+            or any(ord(c) < 33 or ord(c) >= 127 for c in target + authority)):
+        raise QualificationReadError("INVALID_TRANSPORT_URL")
+    data = (f"GET {target} HTTP/1.1\r\nHost: {authority}\r\n"
+            "Accept: application/json\r\nUser-Agent: szl-serve-qualifier/1\r\n"
+            "Connection: close\r\nAccept-Encoding: identity\r\n\r\n").encode("ascii")
+    sock = _connect_with_budget(host, port, operation)
+    try:
+        if parts.scheme == "https":
+            # Register the TLS socket before any potentially blocking handshake.
+            # System trust store, certificate and hostname verification stay on.
+            operation.remaining()
+            context = ssl.create_default_context()
+            sock.settimeout(operation.remaining())
+            sock = context.wrap_socket(sock, server_hostname=host, do_handshake_on_connect=False)
+            operation.register(sock)
+            sock.settimeout(operation.remaining())
+            sock.do_handshake()
+        # Read the shared cancellation fence immediately before the only GET.
+        sock.settimeout(operation.authorize_get(sock))
+        operation.remaining()
+        sock.sendall(data)
+        yield _RawMetadataResponse(sock, url, operation)
+    finally:
+        operation.unregister(sock)
+        sock.close()
 
 
 def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -117,14 +333,17 @@ def _reject_json_constant(_value: str) -> None:
 def _response_length(headers, limit: int) -> int | None:
     # RFC 9112: a complete JSON prefix is not a complete HTTP message.
     # Refuse ambiguous framing rather than letting a parser choose a length.
+    # Only a single explicit length or lone chunked coding is supported.
     lengths = headers.get_all("Content-Length") or []
     transfers = headers.get_all("Transfer-Encoding") or []
     if transfers:
-        if lengths or len(transfers) != 1 or transfers[0].strip().lower() != "chunked":
+        if lengths or len(transfers) != 1:
             raise QualificationReadError("AMBIGUOUS_RESPONSE_FRAMING")
+        if transfers[0].strip(" \t").lower() != "chunked":
+            raise QualificationReadError("UNSUPPORTED_RESPONSE_TRANSFER_ENCODING")
         return None
     if not lengths:
-        return None
+        raise QualificationReadError("MISSING_RESPONSE_LENGTH")
     if len(lengths) != 1:
         raise QualificationReadError("AMBIGUOUS_RESPONSE_FRAMING")
     raw = lengths[0].strip(" \t")
@@ -137,6 +356,46 @@ def _response_length(headers, limit: int) -> int | None:
     if declared > limit:
         raise QualificationReadError("RESPONSE_TOO_LARGE")
     return declared
+
+
+def _read_chunked(response, limit: int) -> bytes:
+    # RFC 9112 section 7.1, intentionally excludes extensions/trailers.
+    # Size lines and delimiters are read from the raw stream, not http.client.
+    if response.version != b"HTTP/1.1":
+        raise QualificationReadError("CHUNKED_REQUIRES_HTTP11")
+    if response.headers.get_all("Trailer"):
+        raise QualificationReadError("UNSUPPORTED_TRAILER")
+    body = bytearray()
+    overhead = 0
+    for count in range(MAX_CHUNKS + 1):
+        line = response.readline(MAX_CHUNK_SIZE_LINE)
+        overhead += len(line)
+        size_text = line[:-2]
+        if b";" in size_text:
+            raise QualificationReadError("UNSUPPORTED_CHUNK_EXTENSION")
+        if not _HEX.fullmatch(size_text):
+            raise QualificationReadError("INVALID_CHUNK_SIZE")
+        # Bound before conversion, including leading-zero cases.
+        significant = size_text.lstrip(b"0") or b"0"
+        if len(significant) > len(f"{limit:x}"):
+            raise QualificationReadError("RESPONSE_TOO_LARGE")
+        size = int(significant, 16)
+        if overhead > MAX_CHUNK_OVERHEAD:
+            raise QualificationReadError("CHUNK_WIRE_BUDGET_EXCEEDED")
+        if size == 0:
+            if response.readline(MAX_HEADER_LINE) != b"\r\n":
+                raise QualificationReadError("UNSUPPORTED_TRAILER")
+            return bytes(body)
+        if count == MAX_CHUNKS:
+            raise QualificationReadError("CHUNK_COUNT_EXCEEDED")
+        if size > limit - len(body):
+            raise QualificationReadError("RESPONSE_TOO_LARGE")
+        chunk = response.read(size)
+        if len(chunk) != size or response.read(2) != b"\r\n":
+            raise QualificationReadError("INVALID_CHUNK_DELIMITER")
+        overhead += 2
+        body.extend(chunk)
+    raise QualificationReadError("INCOMPLETE_RESPONSE")
 
 
 def _validate_json_text(value: Any) -> None:
@@ -159,29 +418,88 @@ def _validate_json_text(value: Any) -> None:
 
 
 def fetch_json(url: str, timeout_seconds: float, max_response_bytes: int) -> Readback:
-    """Fetch one bounded JSON object and reject redirects across origins."""
+    """One bounded admitted metadata read with a whole caller-time budget.
+
+    DNS/kernel activity may outlive cancellation, retaining its worker slot.
+    No waiting queue, no HTTP retry, no new authorized GET after expiry.
+    """
 
     if (type(timeout_seconds) not in (int, float) or timeout_seconds <= 0
             or timeout_seconds > 30 or not math.isfinite(timeout_seconds)):
         raise ValueError("timeout_seconds must be in (0, 30]")
     if type(max_response_bytes) is not int or max_response_bytes <= 0 or max_response_bytes > 1024 * 1024:
         raise ValueError("max_response_bytes must be in (0, 1048576]")
+    operation = _ReadOperation(time.monotonic() + timeout_seconds)
+    if any(ord(ch) <= 32 or ord(ch) == 127 for ch in url):
+        raise QualificationReadError("INVALID_TRANSPORT_URL")
+    slots = _ACTIVE_READS
+    if not slots.acquire(blocking=False):
+        raise QualificationReadError("TRANSPORT_CAPACITY_EXHAUSTED")
+    done = threading.Event()
+    outcome = []
 
+    def worker():
+        try:
+            operation.remaining()
+            outcome.append(_fetch_json(url, operation, max_response_bytes))
+        except QualificationReadError as exc:
+            outcome.append(exc)
+        except Exception as exc:
+            outcome.append(QualificationReadError(f"TRANSPORT_{type(exc).__name__.upper()}"))
+        finally:
+            slots.release()  # Only completed work frees admission.
+            done.set()
+
+    try:
+        threading.Thread(target=worker, daemon=True, name="szl-metadata-read").start()
+    except Exception:
+        slots.release()  # start failed before worker ran
+        raise QualificationReadError("TRANSPORT_WORKER_START_FAILED") from None
+    except BaseException:
+        # An interrupt during thread.start cannot prove whether it launched.
+        # Cancel and conservatively leave capacity to that worker, if any.
+        operation.cancel()
+        raise
+    try:
+        if not done.wait(operation.remaining()):
+            raise QualificationReadError("TRANSPORT_DEADLINE_EXCEEDED")
+        operation.remaining()  # A completion at/after expiry is not evidence.
+        if not outcome:
+            raise QualificationReadError("TRANSPORT_WORKER_FAILURE")
+        if isinstance(outcome[0], QualificationReadError):
+            raise outcome[0]
+        return outcome[0]
+    finally:
+        # Even caller cancellation (e.g. KeyboardInterrupt) closes admission to
+        # late GET and shuts down an owned socket where the OS supports it.
+        if not done.is_set():
+            operation.cancel()
+
+
+def _fetch_json(url: str, operation: _ReadOperation, max_response_bytes: int) -> Readback:
     request = Request(
         url,
         headers={"Accept": "application/json", "User-Agent": "szl-serve-qualifier/1"},
         method="GET",
     )
     try:
-        with _open_url(request, timeout_seconds) as response:  # nosec B310
+        with _open_url(request, operation) as response:  # nosec B310
             final_url = response.geturl()
             if not _same_origin(url, final_url):
                 raise QualificationReadError("CROSS_ORIGIN_REDIRECT")
+            content_types = response.headers.get_all("Content-Type") or []
+            if len(content_types) != 1:
+                raise QualificationReadError("CONTENT_TYPE_NOT_JSON")
             content_type = response.headers.get_content_type().lower()
             if content_type != "application/json":
                 raise QualificationReadError("CONTENT_TYPE_NOT_JSON")
+            encodings = response.headers.get_all("Content-Encoding") or []
+            if encodings and (len(encodings) != 1 or encodings[0].strip(" \t").lower() != "identity"):
+                raise QualificationReadError("UNSUPPORTED_CONTENT_ENCODING")
+            if response.headers.get_all("Trailer"):
+                raise QualificationReadError("UNSUPPORTED_TRAILER")
             declared = _response_length(response.headers, max_response_bytes)
-            raw = response.read(max_response_bytes + 1)
+            raw = _read_chunked(response, max_response_bytes) if declared is None else response.read(declared)
             if declared is not None and len(raw) != declared:
                 raise QualificationReadError("INCOMPLETE_RESPONSE")
     except QualificationReadError:
