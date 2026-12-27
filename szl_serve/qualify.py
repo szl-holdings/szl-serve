@@ -33,6 +33,7 @@ SCHEMA = "szl.serve-qualification/v1"
 EXPECTED_SOURCE_REPOSITORY = "szl-holdings/szl-forge"
 DEFAULT_TIMEOUT_SECONDS = 5.0
 DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024
+MAX_JSON_NESTING = 64
 ENDPOINTS = {
     "build_info": "/api/build-info",
     "identity": "/api/v1/identity",
@@ -113,12 +114,57 @@ def _reject_json_constant(_value: str) -> None:
     raise QualificationReadError("NONFINITE_JSON_NUMBER")
 
 
+def _response_length(headers, limit: int) -> int | None:
+    # RFC 9112: a complete JSON prefix is not a complete HTTP message.
+    # Refuse ambiguous framing rather than letting a parser choose a length.
+    lengths = headers.get_all("Content-Length") or []
+    transfers = headers.get_all("Transfer-Encoding") or []
+    if transfers:
+        if lengths or len(transfers) != 1 or transfers[0].strip().lower() != "chunked":
+            raise QualificationReadError("AMBIGUOUS_RESPONSE_FRAMING")
+        return None
+    if not lengths:
+        return None
+    if len(lengths) != 1:
+        raise QualificationReadError("AMBIGUOUS_RESPONSE_FRAMING")
+    raw = lengths[0].strip(" \t")
+    if not raw.isascii() or not raw.isdigit():
+        raise QualificationReadError("INVALID_RESPONSE_LENGTH")
+    digits = raw.lstrip("0") or "0"
+    if len(digits) > len(str(limit)):
+        raise QualificationReadError("RESPONSE_TOO_LARGE")
+    declared = int(digits)
+    if declared > limit:
+        raise QualificationReadError("RESPONSE_TOO_LARGE")
+    return declared
+
+
+def _validate_json_text(value: Any) -> None:
+    # A bounded byte count is not a nesting bound. Validate before hashing
+    # untrusted fields so escaped lone surrogates and deep objects fail closed
+    # regardless of the interpreter's recursion limit.
+    todo = [(value, 1)]
+    while todo:
+        node, depth = todo.pop()
+        if depth > MAX_JSON_NESTING:
+            raise QualificationReadError("INVALID_JSON")
+        if isinstance(node, str):
+            node.encode("utf-8")
+        elif isinstance(node, dict):
+            for key, child in node.items():
+                key.encode("utf-8")
+                todo.append((child, depth + 1))
+        elif isinstance(node, list):
+            todo.extend((child, depth + 1) for child in node)
+
+
 def fetch_json(url: str, timeout_seconds: float, max_response_bytes: int) -> Readback:
     """Fetch one bounded JSON object and reject redirects across origins."""
 
-    if timeout_seconds <= 0 or timeout_seconds > 30:
+    if (type(timeout_seconds) not in (int, float) or timeout_seconds <= 0
+            or timeout_seconds > 30 or not math.isfinite(timeout_seconds)):
         raise ValueError("timeout_seconds must be in (0, 30]")
-    if max_response_bytes <= 0 or max_response_bytes > 1024 * 1024:
+    if type(max_response_bytes) is not int or max_response_bytes <= 0 or max_response_bytes > 1024 * 1024:
         raise ValueError("max_response_bytes must be in (0, 1048576]")
 
     request = Request(
@@ -134,7 +180,10 @@ def fetch_json(url: str, timeout_seconds: float, max_response_bytes: int) -> Rea
             content_type = response.headers.get_content_type().lower()
             if content_type != "application/json":
                 raise QualificationReadError("CONTENT_TYPE_NOT_JSON")
+            declared = _response_length(response.headers, max_response_bytes)
             raw = response.read(max_response_bytes + 1)
+            if declared is not None and len(raw) != declared:
+                raise QualificationReadError("INCOMPLETE_RESPONSE")
     except QualificationReadError:
         raise
     except Exception as exc:
@@ -149,9 +198,12 @@ def fetch_json(url: str, timeout_seconds: float, max_response_bytes: int) -> Rea
             parse_constant=_reject_json_constant,
             parse_float=_finite_json_float,
         )
+        # Validate Unicode scalars and serialization of the bounded document
+        # before any raw provider field can reach the receipt's UTF-8 hash.
+        _validate_json_text(value)
     except QualificationReadError:
         raise
-    except (UnicodeDecodeError, ValueError, OverflowError):
+    except (UnicodeError, ValueError, OverflowError, RecursionError):
         raise QualificationReadError("INVALID_JSON") from None
     if not isinstance(value, dict):
         raise QualificationReadError("JSON_ROOT_NOT_OBJECT")
@@ -199,7 +251,9 @@ def _evaluate(payloads: Mapping[str, Mapping[str, Any]]) -> list[dict[str, Any]]
     models = payloads["models"]
 
     model_rows = models.get("data") if isinstance(models.get("data"), list) else []
-    model_ids = [row.get("id") for row in model_rows if isinstance(row, Mapping)]
+    # Keep one identity slot for every reported row: a malformed extra row
+    # cannot silently disappear and turn an ambiguous list into exact parity.
+    model_ids = [row.get("id") if isinstance(row, Mapping) else None for row in model_rows]
     identity_failure_code = (
         identity["failure_code"] if "failure_code" in identity else "__MISSING__"
     )

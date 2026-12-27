@@ -153,6 +153,9 @@ class FakeHeaders:
     def get_content_type(self) -> str:
         return self.content_type
 
+    def get_all(self, _name):
+        return None  # synthetic close-delimited response with no framing header
+
 
 class FakeResponse:
     def __init__(
