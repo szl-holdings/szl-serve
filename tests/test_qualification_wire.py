@@ -177,8 +177,8 @@ class StrictRawWire(unittest.TestCase):
         with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler) as server:
             server.daemon_threads = True
             if tls:
-                if tls.minimum_version < ssl.TLSVersion.TLSv1_2:
-                    tls.minimum_version = ssl.TLSVersion.TLSv1_2
+                # The context is exclusively a synthetic server fixture.
+                tls.minimum_version = ssl.TLSVersion.TLSv1_2
                 server.socket = tls.wrap_socket(server.socket, server_side=True)
             thread = threading.Thread(target=lambda: server.serve_forever(poll_interval=0.01), daemon=True)
             thread.start()
@@ -268,6 +268,17 @@ class StrictRawWire(unittest.TestCase):
                 context.wrap_socket.assert_called_once_with(raw_socket, server_hostname="example.invalid",
                                                            do_handshake_on_connect=False)
                 raw_socket.sendall.assert_not_called()
+        context = MagicMock()
+        context.minimum_version = ssl.TLSVersion.MAXIMUM_SUPPORTED
+        raw_socket = MagicMock()
+        with patch.object(qualifier.ssl, "create_default_context", return_value=context), \
+             patch.object(qualifier, "_connect_with_budget", return_value=raw_socket):
+            with self.assertRaisesRegex(qualifier.QualificationReadError, "UNSUPPORTED_TLS_MINIMUM_POLICY"):
+                with qualifier._open_url(qualifier.Request("https://example.invalid/metadata"),
+                                         qualifier._ReadOperation(time.monotonic()+1)):
+                    self.fail("unsupported policy must not reach transport")
+        context.wrap_socket.assert_not_called()
+        raw_socket.sendall.assert_not_called()
 
     @unittest.skipUnless(shutil.which("openssl"),"openssl required for synthetic certificate")
     def test_tls_certificate_validation_and_trusted_chunked(self):
@@ -277,7 +288,9 @@ class StrictRawWire(unittest.TestCase):
                             "-keyout",key,"-out",cert,"-days","1","-subj","/CN=127.0.0.1",
                             "-addext","subjectAltName=IP:127.0.0.1"],check=True,
                            stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-            server=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);server.load_cert_chain(cert,key)
+            server=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            server.minimum_version = ssl.TLSVersion.TLSv1_2
+            server.load_cert_chain(cert,key)
             with self.assertRaisesRegex(qualifier.QualificationReadError,"TRANSPORT_SSLCERTVERIFICATIONERROR"):
                 self.raw(b'2\r\n{}\r\n0\r\n\r\n',tls=server,scheme="https")
             with patch.dict(os.environ,{"SSL_CERT_FILE":cert}):

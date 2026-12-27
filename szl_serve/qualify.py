@@ -290,8 +290,15 @@ def _open_url(request: Request, operation: _ReadOperation):
             operation.remaining()
             context = ssl.create_default_context()
             # Set an explicit TLS floor without lowering a stricter system policy.
-            if context.minimum_version < ssl.TLSVersion.TLSv1_2:
+            configured_minimum = context.minimum_version
+            if configured_minimum == ssl.TLSVersion.TLSv1_3:
+                context.minimum_version = ssl.TLSVersion.TLSv1_3
+            elif configured_minimum in (ssl.TLSVersion.MINIMUM_SUPPORTED, ssl.TLSVersion.SSLv3,
+                                        ssl.TLSVersion.TLSv1, ssl.TLSVersion.TLSv1_1,
+                                        ssl.TLSVersion.TLSv1_2):
                 context.minimum_version = ssl.TLSVersion.TLSv1_2
+            else:
+                raise QualificationReadError("UNSUPPORTED_TLS_MINIMUM_POLICY")
             sock.settimeout(operation.remaining())
             sock = context.wrap_socket(sock, server_hostname=host, do_handshake_on_connect=False)
             operation.register(sock)
