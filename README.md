@@ -228,7 +228,7 @@ Never invent a joule. Hash-chain a serve receipt: request hash, output hash, mod
 
 ## Speculative decode silhouette (optional)
 
-Pointer to [`szl-holdings/szl-specdecode`](https://github.com/szl-holdings/szl-specdecode) (HF twin [`SZLHOLDINGS/szl-specdecode`](https://huggingface.co/SZLHOLDINGS/szl-specdecode)). Soft-imports `szl_specdecode.verify_draft` when that package is installed; otherwise labels **SPECDECODE=UNAVAILABLE**. GPU draft kernels stay **UNAVAILABLE**. Speedup claim stays **null** until a MEASURED draft/target pair receipt exists. Not a rehost of Medusa, EAGLE, TensorRT-LLM speculative decoding, or vLLM. Credit Stephen Lutar. MEASURED-or-null.
+The optional integration uses [`szl-holdings/szl-specdecode`](https://github.com/szl-holdings/szl-specdecode). A corresponding Hub artifact could not be verified on 26 December 2026. The [adapter](szl_serve/specdecode.py) imports `szl_specdecode.verify_draft` when that package is installed; otherwise labels **SPECDECODE=UNAVAILABLE**. GPU draft kernels stay **UNAVAILABLE**. Speedup claim stays **null** until a MEASURED draft/target pair receipt exists. Not a rehost of Medusa, EAGLE, TensorRT-LLM speculative decoding, or vLLM. Credit Stephen Lutar. MEASURED-or-null.
 
 ```python
 from szl_serve.specdecode import probe_specdecode, get_verify_draft
