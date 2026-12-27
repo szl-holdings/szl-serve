@@ -289,6 +289,9 @@ def _open_url(request: Request, operation: _ReadOperation):
             # System trust store, certificate and hostname verification stay on.
             operation.remaining()
             context = ssl.create_default_context()
+            # Set an explicit TLS floor without lowering a stricter system policy.
+            if context.minimum_version < ssl.TLSVersion.TLSv1_2:
+                context.minimum_version = ssl.TLSVersion.TLSv1_2
             sock.settimeout(operation.remaining())
             sock = context.wrap_socket(sock, server_hostname=host, do_handshake_on_connect=False)
             operation.register(sock)

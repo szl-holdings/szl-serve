@@ -15,7 +15,7 @@ import subprocess
 import shutil
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from szl_serve import qualify as qualifier
 
@@ -171,11 +171,14 @@ class StrictRawWire(unittest.TestCase):
                         if delay:
                             time.sleep(delay)
                 except (BrokenPipeError, ConnectionResetError, ssl.SSLError):
+                    # Rejected framing or cancellation closes the synthetic client before all test bytes are sent.
                     pass
 
         with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler) as server:
             server.daemon_threads = True
             if tls:
+                if tls.minimum_version < ssl.TLSVersion.TLSv1_2:
+                    tls.minimum_version = ssl.TLSVersion.TLSv1_2
                 server.socket = tls.wrap_socket(server.socket, server_side=True)
             thread = threading.Thread(target=lambda: server.serve_forever(poll_interval=0.01), daemon=True)
             thread.start()
@@ -240,6 +243,31 @@ class StrictRawWire(unittest.TestCase):
                 with self.assertRaises(qualifier.QualificationReadError):
                     qualifier.fetch_json(url,1,1024)
                 connect.assert_not_called()
+
+    def test_tls_floor_preserves_stricter_context_and_trust(self):
+        # Model a returned context with either an unspecified floor or a
+        # stronger policy. No old protocol is enabled in an actual SSLContext.
+        for minimum, expected in ((ssl.TLSVersion.MINIMUM_SUPPORTED, ssl.TLSVersion.TLSv1_2),
+                                  (ssl.TLSVersion.TLSv1_3, ssl.TLSVersion.TLSv1_3)):
+            with self.subTest(minimum=minimum):
+                context = MagicMock()
+                context.minimum_version = minimum
+                context.verify_mode = ssl.CERT_REQUIRED
+                context.check_hostname = True
+                context.wrap_socket.side_effect = OSError("synthetic handshake stop")
+                raw_socket = MagicMock()
+                with patch.object(qualifier.ssl, "create_default_context", return_value=context), \
+                     patch.object(qualifier, "_connect_with_budget", return_value=raw_socket):
+                    with self.assertRaises(OSError):
+                        with qualifier._open_url(qualifier.Request("https://example.invalid/metadata"),
+                                                 qualifier._ReadOperation(time.monotonic()+1)):
+                            self.fail("no response expected")
+                self.assertEqual(context.minimum_version, expected)
+                self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+                self.assertTrue(context.check_hostname)
+                context.wrap_socket.assert_called_once_with(raw_socket, server_hostname="example.invalid",
+                                                           do_handshake_on_connect=False)
+                raw_socket.sendall.assert_not_called()
 
     @unittest.skipUnless(shutil.which("openssl"),"openssl required for synthetic certificate")
     def test_tls_certificate_validation_and_trusted_chunked(self):
@@ -395,7 +423,9 @@ class CallerDeadline(unittest.TestCase):
                     time.sleep(0.2)
                     data=self.request.recv(8192)
                     seen.append(data)
-                except OSError: pass
+                except OSError:
+                    # The deadline cancels the synthetic connection while this peer is waiting for bytes.
+                    pass
         with socketserver.ThreadingTCPServer(("127.0.0.1",0),Stall) as server:
             server.daemon_threads=True
             thread=threading.Thread(target=lambda:server.serve_forever(poll_interval=0.01),daemon=True)
