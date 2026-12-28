@@ -203,3 +203,31 @@ def test_live_cli_admits_env_defaults_and_prefers_recorded_evidence(monkeypatch,
     assert main([*args, "--evidence", str(path)]) == 0
     assert json.loads(capsys.readouterr().out)["evidence_source"] == "fixture"
     assert probes == [(endpoint, "fixture.gguf")]
+
+
+@pytest.mark.parametrize("value", ["false", "true", 1])
+def test_recorded_canary_flags_require_json_booleans(value):
+    evidence = full_evidence()
+    evidence["endpoint"]["health_ok"] = value
+    evidence["interruption_resume"]["interrupted"] = value
+    evidence["cpu_gpu_parity"].update(
+        gpu_output_sha256="d" * 64,
+        tolerance_accepted=value,
+        tolerance_note="reviewed numeric tolerance",
+    )
+    result = build_receipt(opt_in=True, admission_id="fixture", owner="test", evidence=evidence,
+                           expected_checkpoint_sha256=SHA)
+    checks = verdicts(result)
+    assert {checks[name] for name in ("smoke", "interruption_resume", "cpu_gpu_parity")} == {FAIL}
+    assert result["verdict"] == FAIL
+
+
+@pytest.mark.parametrize("note", ["  ", 1, ["reviewed"]])
+def test_parity_tolerance_requires_nonblank_text(note):
+    evidence = full_evidence()
+    evidence["cpu_gpu_parity"].update(
+        gpu_output_sha256="d" * 64, tolerance_accepted=True, tolerance_note=note,
+    )
+    result = build_receipt(opt_in=True, admission_id="fixture", owner="test", evidence=evidence,
+                           expected_checkpoint_sha256=SHA)
+    assert verdicts(result)["cpu_gpu_parity"] == FAIL
