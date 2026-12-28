@@ -156,7 +156,7 @@ def evaluate(evidence: Dict[str, Any], expected_checkpoint_sha256: Optional[str]
 
     endpoint = evidence.get("endpoint") or {}
     if endpoint:
-        checks.append(_check("smoke", PASS if endpoint.get("health_ok") else FAIL,
+        checks.append(_check("smoke", PASS if endpoint.get("health_ok") is True else FAIL,
                              "endpoint %s health_ok=%s model=%s" % (endpoint.get("url"), endpoint.get("health_ok"),
                                                                      endpoint.get("model_alias"))))
     else:
@@ -178,7 +178,8 @@ def evaluate(evidence: Dict[str, Any], expected_checkpoint_sha256: Optional[str]
     cpu_out, gpu_out = parity.get("cpu_output_sha256"), parity.get("gpu_output_sha256")
     if cpu_out and gpu_out:
         same = cpu_out == gpu_out
-        tolerated = bool(parity.get("tolerance_accepted")) and bool(parity.get("tolerance_note"))
+        note = parity.get("tolerance_note")
+        tolerated = parity.get("tolerance_accepted") is True and isinstance(note, str) and bool(note.strip())
         checks.append(_check("cpu_gpu_parity", PASS if same or tolerated else FAIL,
                              "cpu=%s gpu=%s" % (cpu_out[:16], gpu_out[:16])))
     else:
@@ -186,7 +187,7 @@ def evaluate(evidence: Dict[str, Any], expected_checkpoint_sha256: Optional[str]
 
     resume = evidence.get("interruption_resume") or {}
     if resume:
-        ok = (bool(resume.get("interrupted")) and bool(resume.get("resumed_from_sha256"))
+        ok = (resume.get("interrupted") is True and bool(resume.get("resumed_from_sha256"))
               and resume.get("resumed_from_sha256") == resume.get("checkpoint_sha256"))
         checks.append(_check("interruption_resume", PASS if ok else FAIL,
                              "interrupted=%s resumed_from=%s checkpoint=%s" % (
