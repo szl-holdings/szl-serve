@@ -6,6 +6,10 @@ from __future__ import annotations
 import copy
 import json
 
+import pytest
+
+import szl_serve.blackwell_canary as canary
+
 from szl_serve.blackwell_canary import (
     FAIL,
     HOLD,
@@ -153,3 +157,49 @@ def test_cli_exit_codes_and_evidence_file(tmp_path):
     assert verify_receipt(receipt)[0] is True
     rc_hold = main(["--admission-id", "lease-1", "--owner", "stephen", "--evidence", str(ev_path)])
     assert rc_hold == 3
+
+
+@pytest.mark.parametrize(
+    ("args", "reason"),
+    [
+        (["--owner", "operator", "--admission-id", "lease-1"], "canary is opt-in; --opt-in not given"),
+        (["--opt-in", "--admission-id", "lease-1"], "missing admission owner"),
+        (["--opt-in", "--owner", "operator"], "missing lease/admission id"),
+        (["--opt-in", "--owner", "  ", "--admission-id", "lease-1"], "missing admission owner"),
+        (["--opt-in", "--owner", "operator", "--admission-id", "  "], "missing lease/admission id"),
+    ],
+)
+def test_denied_live_cli_never_starts_probe(monkeypatch, capsys, args, reason):
+    monkeypatch.delenv("SZL_CANARY_OWNER", raising=False)
+    monkeypatch.delenv("SZL_CANARY_ADMISSION_ID", raising=False)
+    monkeypatch.setattr(canary, "probe_live_local", lambda *_: pytest.fail("unexpected live probe"))
+
+    assert main(["--live-local", "--checkpoint", "fixture.gguf", *args]) == 3
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["verdict"] == NOT_RUN
+    assert receipt["admission"]["reasons"] == [reason]
+    assert receipt["evidence_source"] is None
+
+
+def test_live_cli_admits_env_defaults_and_prefers_recorded_evidence(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("SZL_CANARY_OWNER", "test operator")
+    monkeypatch.setenv("SZL_CANARY_ADMISSION_ID", "test-lease")
+    probes = []
+
+    def probe(endpoint, checkpoint):
+        probes.append((endpoint, checkpoint))
+        return full_evidence()
+
+    monkeypatch.setattr(canary, "probe_live_local", probe)
+    endpoint = "http://127.0.0.1:28320"
+    args = ["--opt-in", "--live-local", "--endpoint", endpoint, "--checkpoint", "fixture.gguf",
+            "--expected-checkpoint-sha256", SHA]
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out)["verdict"] == PASS
+    assert probes == [(endpoint, "fixture.gguf")]
+
+    path = tmp_path / "recorded.json"
+    path.write_text(json.dumps(full_evidence()), encoding="utf-8")
+    assert main([*args, "--evidence", str(path)]) == 0
+    assert json.loads(capsys.readouterr().out)["evidence_source"] == "fixture"
+    assert probes == [(endpoint, "fixture.gguf")]

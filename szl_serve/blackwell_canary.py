@@ -218,6 +218,17 @@ def overall(checks: List[Dict[str, str]], admitted: bool) -> str:
     return PASS
 
 
+def _admission_reasons(opt_in: bool, admission_id: Optional[str], owner: Optional[str]) -> List[str]:
+    reasons: List[str] = []
+    if opt_in is not True:
+        reasons.append("canary is opt-in; --opt-in not given")
+    if not isinstance(admission_id, str) or not admission_id.strip():
+        reasons.append("missing lease/admission id")
+    if not isinstance(owner, str) or not owner.strip():
+        reasons.append("missing admission owner")
+    return reasons
+
+
 def build_receipt(
     *,
     opt_in: bool,
@@ -228,13 +239,7 @@ def build_receipt(
     config: Optional[Dict[str, Any]] = None,
     inputs: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    reasons: List[str] = []
-    if not opt_in:
-        reasons.append("canary is opt-in; --opt-in not given")
-    if not admission_id:
-        reasons.append("missing lease/admission id")
-    if not owner:
-        reasons.append("missing admission owner")
+    reasons = _admission_reasons(opt_in, admission_id, owner)
     admitted = not reasons
     ev = evidence or {}
     checks = evaluate(ev, expected_checkpoint_sha256) if admitted else []
@@ -243,7 +248,7 @@ def build_receipt(
         "schema": SCHEMA,
         "issue": "szl-holdings/szl-serve#67",
         "created_at": utc(),
-        "opt_in": bool(opt_in),
+        "opt_in": opt_in is True,
         "admission": {"id": admission_id, "owner": owner, "admitted": admitted, "reasons": reasons},
         "provider_launch": False,
         "paid_compute": False,
@@ -298,7 +303,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     evidence: Optional[Dict[str, Any]] = None
     if args.evidence:
         evidence = json.loads(Path(args.evidence).read_text(encoding="utf-8"))
-    elif args.live_local and args.opt_in:
+    elif args.live_local and not _admission_reasons(args.opt_in, args.admission_id, args.owner):
         evidence = probe_live_local(args.endpoint, args.checkpoint)
     receipt = build_receipt(
         opt_in=args.opt_in,
